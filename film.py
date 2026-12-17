@@ -7,9 +7,11 @@ drawn with skia and piped to ffmpeg.
     python film.py still 630 frame.png          # one frame of the film
     python film.py render film.mp4              # the whole film (1842 frames at 30 fps)
     python film.py render part.mp4 --start 450 --end 1002
+    python film.py --clip clips/ID.mp4 render film_clip.mp4      # a real clip, analysed by analyze_clip.py
 
 Timings in this file are in scene seconds; render_film() maps film frames to scene time and
-splices in the pixel zoom. The clip and everything "found" on it come from SRC (see the README).
+splices in the pixel zoom. The clip and everything "found" on it come from SRC: the synthetic clip by default, or a real
+clip with --clip (see the README). The stages work with any number of faces; face 0 is followed.
 """
 import argparse
 import math
@@ -28,6 +30,8 @@ def _parse_args():
     ap = argparse.ArgumentParser(description='Render the Layer 3 pipeline film.')
     ap.add_argument('--mesh', help='canonical_face_model.obj (default: assets/ beside this file)')
     ap.add_argument('--font-dir', help='folder holding the Inter and DejaVu Sans Mono files (default: assets/fonts, then system fonts)')
+    ap.add_argument('--clip', help='a real clip to use instead of the synthetic one (needs its analysis JSON)')
+    ap.add_argument('--analysis', help='analysis JSON written by analyze_clip.py (default: CLIP.analysis.json)')
     sub = ap.add_subparsers(dest='cmd', required=True)
     st = sub.add_parser('still', help='render one film frame to a PNG')
     st.add_argument('frame', type=int)
@@ -40,15 +44,18 @@ def _parse_args():
     return ap.parse_args()
 
 
-ARGS = _parse_args() if __name__ == '__main__' else argparse.Namespace(mesh=None, font_dir=None)
+ARGS = _parse_args() if __name__ == '__main__' else argparse.Namespace(mesh=None, font_dir=None, clip=None, analysis=None)
 filmlib.configure(mesh=ARGS.mesh, font_dir=ARGS.font_dir)      # before the imports below, which read the mesh
 
 from filmlib import (W, H, FPS, TW, TH, BG, TXT, DIM, FRAMEC, MINT, AMBER, VIOLET, col, clamp, seg, ez, ez5,  # noqa: E402
                      lerp, rad, font, text, stroke, fill, FACES, EDGES, DNOSE, L_LIPS_O, L_LIPS_I, L_EYE_R,
                      L_EYE_L, L_OVAL, L_BROW_R, L_BROW_L)
-from synthetic_source import SyntheticSource  # noqa: E402
-
-SRC = SyntheticSource()      # swap in a source built on a real clip here
+if ARGS.clip:
+    from clip_source import ClipSource  # noqa: E402
+    SRC = ClipSource(ARGS.clip, ARGS.analysis)
+else:
+    from synthetic_source import SyntheticSource  # noqa: E402
+    SRC = SyntheticSource()
 DUR = 53.0                   # scene seconds, without the pixel zoom
 
 # ---------------------------------------------------------------- camera
@@ -332,10 +339,22 @@ for w_, h_, g_ in ((1.0, 7.0, 8), (1.4, 5.6, 7), (1.8, 4.4, 6), (2.2, 3.4, 5), (
     _x += w_ + 1.0
 NET_END = _x - 1.0
 PANEL = frame((107.0, 7.5, 0.0), yaw=rad(-20), hw=6.5, hh=4.0)
-FA, FB = SRC.faces                                   # face 0 is followed, face 1 stays on the frame
-MS0 = round(SRC.stack_first / SRC.src_fps * 1000)    # time of the first stack frame, ms
-CMS = round(SRC.chosen / SRC.src_fps * 1000)         # time of the chosen frame, ms
+FA = SRC.faces[0]                                    # face 0 is followed; any other face stays on the frame
+
+
+def frame_ms(fi):
+    """Time of clip frame fi in ms, from the clip's own frame rate."""
+    return round(fi / SRC.src_fps * 1000)
+
+
+MS0 = frame_ms(SRC.stack_first)                      # time of the first stack frame, ms
+CMS = frame_ms(SRC.chosen)                           # time of the chosen frame, ms
 SAMPLE_MS = 200                                      # fps=5
+
+
+def fmt_signed(x):
+    """Two decimals with a sign, and never "-0.00"."""
+    return '%+.2f' % (round(x, 2) + 0.0)
 
 
 def fmt_ms(ms):
@@ -348,8 +367,8 @@ def bbox(px, py, m=0.14):
     return x0 - m * w, y0 - m * h, x1 + m * w, y1 + m * h
 
 
-BOX_A = bbox(FA['px'], FA['py'])
-BOX_B = bbox(FB['px'], FB['py'])
+FBOX = [bbox(f['px'], f['py']) for f in SRC.faces]
+BOX_A = FBOX[0]
 _cs = 1.12 * max(BOX_A[2] - BOX_A[0], BOX_A[3] - BOX_A[1])
 _ccx, _ccy = (BOX_A[0] + BOX_A[2]) / 2, (BOX_A[1] + BOX_A[3]) / 2
 CROP = (_ccx - _cs / 2, _ccy - _cs / 2, _ccx + _cs / 2, _ccy + _cs / 2)
@@ -584,6 +603,12 @@ def build(cam, t, items, refl):
     vt = SRC.stack_first / SRC.src_fps - 6.0 + min(t, 6.0)      # the clip plays for 6 s, then holds
     tex_src = SRC.frame(int(round(vt * SRC.src_fps)))
     add(SCREEN['C'], lambda c: (stand(c, cam, SCREEN), draw_img_plane(c, cam, SCREEN, tex_src, outline=FRAMEC, oa=0.5, ow=1.6)))
+    if not getattr(SRC, 'has_timecode', True):         # a real clip carries no timecode of its own: show the clock beside it
+        ms = int(round(vt * 1000))
+        tc = '%02d:%02d:%02d.%03d' % (ms // 3600000, ms // 60000 % 60, ms // 1000 % 60, ms % 1000)
+        corner = SCREEN['C'] + SCREEN['R'] * SCREEN['hw'] + SCREEN['U'] * (SCREEN['hh'] + 0.45)
+        add(SCREEN['C'] + SCREEN['N'] * 0.5, lambda c: billboard(c, cam, corner, tc, 'mono', 24, TXT,
+                                                                 seg(t, 0.4, 1.2) * (1 - seg(t, 12.6, 13.2)), align='r', bg=True))
     refl.append((SCREEN, tex_src, 0.07))
 
     # ---------------- 02 stack + samples
@@ -609,14 +634,14 @@ def build(cam, t, items, refl):
                     if pl > 0:
                         j = SAMP.index(k)
                         b = fr['C'] - fr['U'] * (fr['hh'] + 0.55)
-                        billboard(c, cam, b, fmt_ms(MS0 + SAMPLE_MS * j) + ' ms', 'mono', 22,
+                        billboard(c, cam, b, fmt_ms(frame_ms(SRC.stack_first + SAMP[j])) + ' ms', 'mono', 22,
                                   FRAMEC if j != 2 else TXT, pl * (1 - dim), dy=6)
                 add(fr['C'], fn)
             else:
                 add(fr['C'], lambda c, fr=fr, tex=tex, alpha=alpha: draw_img_plane(
                     c, cam, fr, tex, alpha=alpha, outline=FRAMEC, oa=max(0.10, 0.30 * min(1, alpha * 3)), ow=1.0))
         a1 = seg(t, 8.9, 9.4) * (1 - seg(t, 10.2, 10.7))
-        add((21, 9.2, 0), lambda c: billboard(c, cam, (21, 8.9, 0), '30 frames per second', 'mono', 24, TXT, a1, bg=True))
+        add((21, 9.2, 0), lambda c: billboard(c, cam, (21, 8.9, 0), ('%.2f' % SRC.src_fps).rstrip('0').rstrip('.') + ' frames per second', 'mono', 24, TXT, a1, bg=True))
         a2 = seg(t, 12.0, 12.6)
         add((26.5, 9.9, 0), lambda c: billboard(c, cam, (26.5, 9.6, 0), 'fps=5  ·  one frame every 200 ms', 'mono', 24, TXT, a2, bg=True))
         if t >= 13.0:   # empty slot left behind by the chosen frame
@@ -657,7 +682,8 @@ def build(cam, t, items, refl):
             refl.append((fr, texc, 0.07 * seg(t, 15.0, 15.6)))
 
         if t >= 16.4:
-            for bi, (bx, P, tb) in enumerate(((BOX_A, FA, 16.75), (BOX_B, FB, 16.95))):
+            for bi, (bx, P) in enumerate(zip(FBOX, SRC.faces)):
+                tb = 16.75 + 0.2 * bi
                 pb = ez(seg(t, tb, tb + 0.35))
                 if pb <= 0:
                     continue
@@ -682,7 +708,7 @@ def build(cam, t, items, refl):
 
             # labels over faces
             def fn_lab(c):
-                for bi, (bx, P) in enumerate(((BOX_A, FA), (BOX_B, FB))):
+                for bi, (bx, P) in enumerate(zip(FBOX, SRC.faces)):
                     tb = 16.95 + 0.2 * bi
                     a = seg(t, tb, tb + 0.3) * (1 - seg(t, 33.3, 33.9))
                     if a <= 0:
@@ -694,7 +720,7 @@ def build(cam, t, items, refl):
                     tid = 29.6 + 1.2 * bi
                     a_id = seg(t, tid, tid + 0.5)
                     a_role = seg(t, tid + 0.9, tid + 1.4)
-                    s0 = 'face %d   %.2f' % (bi, P['score'])
+                    s0 = 'face %d' % bi + ('   %.2f' % P['score'] if P.get('score') is not None else '')
                     if a_id < 1:
                         billboard(c, cam, top, s0, 'mono', 22, MINT, a * (1 - a_id), dy=-14, bg=True)
                     if a_id > 0:
@@ -708,9 +734,9 @@ def build(cam, t, items, refl):
             # landmark overlays
             if p_lm > 0:
                 maskB = DNOSE < p_lm * 13.5
-                PwB = mesh_world(fr, FB, FB['px'], FB['py'], FB['V'])
-                colB = tuple(lerp(np.array(MINT, float), np.array(AMBER, float), p_id * 0.0))
-                add(fr['C'] + fr['N'] * 0.15, lambda c: draw_holo(c, cam, PwB, maskB, colB, a_pts=0.85, a_edge=0.22, a_cont=0.7))
+                for FO in SRC.faces[1:]:
+                    PwB = mesh_world(fr, FO, FO['px'], FO['py'], FO['V'])
+                    add(fr['C'] + fr['N'] * 0.15, lambda c, PwB=PwB: draw_holo(c, cam, PwB, maskB, MINT, a_pts=0.85, a_edge=0.22, a_cont=0.7))
                 ex = p_lift * rad(13) * math.sin((t - 20.0) * 0.8)
                 pxa, pya, Vra = SRC.face_points(0, ex) if p_lift > 0 else (FA['px'], FA['py'], FA['V'])
                 PwA = mesh_world(fr, FA, pxa, pya, Vra, lift=0.03 + 3.2 * p_lift, zs=1.15 * p_lift, g=1 + 0.55 * p_lift)
@@ -864,7 +890,7 @@ def draw_console(c, cam, con, t, pc):
                                 fill(AMBER, (0.38 + 0.5 * act) * pc if name == FA['speaker'] else 0.30 * pc))
     # mouth signals from landmarks
     ps = seg(t, 27.4, 28.6)
-    sig = [('face 0 · mouth', 345, SRC.mouth[0], MINT, 1.0), ('face 1 · mouth', 440, SRC.mouth[1], MINT, 0.6)]
+    sig = [('face %d · mouth' % q, 345 + 95 * q, SRC.mouth[q], MINT, 1.0 if q == 0 else 0.6) for q in range(len(SRC.faces))]
     for name, y, vals, rgb, aa in sig:
         act = hi if name.startswith('face 0') else 0
         crgb = tuple(lerp(np.array(rgb, float), np.array(AMBER, float), act))
@@ -937,6 +963,7 @@ def draw_panel(c, cam, t, pp):
     c.drawRoundRect(skia.Rect.MakeWH(1300, 800), 20, 20, stroke(VIOLET, 0.7 * pp, 3))
     text(c, 'Expression scores', 60, 92, 'disp', 50, TXT, pp)
     text(c, 'face 0 · %s · %s ms' % (FA['role'], fmt_ms(CMS)), 1240, 90, 'mono', 26, DIM, pp, 'r')
+    xmax = max(0.6, max(v for _, v in SRC.expr))        # bar scale: the track is 0 .. xmax
     for i, (name, v) in enumerate(SRC.expr):
         y = 172 + i * 60
         pb = ez(seg(t, 39.9 + 0.08 * i, 40.9 + 0.08 * i))
@@ -946,7 +973,7 @@ def draw_panel(c, cam, t, pp):
         text(c, name, 60, y + 12, 'sb' if top else 'reg', 34, TXT if top else (196, 202, 212), pp)
         c.drawRoundRect(skia.Rect.MakeXYWH(330, y - 14, 720, 30), 6, 6, fill((255, 255, 255), 0.06 * pp))
         if val > 0.002:
-            c.drawRoundRect(skia.Rect.MakeXYWH(330, y - 14, max(8, 720 * val / 0.6), 30), 6, 6, fill(VIOLET, (1.0 if top else 0.55) * pp))
+            c.drawRoundRect(skia.Rect.MakeXYWH(330, y - 14, min(720, max(8, 720 * val / xmax)), 30), 6, 6, fill(VIOLET, (1.0 if top else 0.55) * pp))
         text(c, '%.2f' % val, 1240, y + 12, 'monob' if top else 'mono', 32, TXT if top else DIM, pp * (pb > 0), 'r')
     pv = ez(seg(t, 41.2, 42.0))
     y = 690
@@ -958,7 +985,7 @@ def draw_panel(c, cam, t, pp):
         c.drawLine(gx0, y, gx1, y, stroke((255, 255, 255), 0.25 * pp * pv, 3))
         c.drawLine((gx0 + gx1) / 2, y - 12, (gx0 + gx1) / 2, y + 12, stroke((255, 255, 255), 0.4 * pp * pv, 2))
         c.drawCircle(lerp((gx0 + gx1) / 2, gx1, v * pv), y, 11, fill(VIOLET, pp * pv))
-        text(c, '%+.2f' % (v * pv), x + 430, y + 12, 'monob', 32, TXT, pp * pv)
+        text(c, fmt_signed(v * pv), x + 430, y + 12, 'monob', 32, TXT, pp * pv)
     text(c, 'expression, not emotion — what the face shows, not what the person feels', 60, 766, 'reg', 26, DIM, pp * seg(t, 42.0, 42.7))
     c.restore()
 
@@ -1042,7 +1069,7 @@ def draw_hud(c, cam, t):
         a = seg(t, 47.3, 48.0)
         text(c, 'From pixels to a time-coded expression track', W / 2, 902, 'disp', 50, TXT, a, 'c')
         chips = [('start_ms', str(CMS)), ('end_ms', str(CMS + SAMPLE_MS)), ('speaker', FA['role']),
-                 ('expr_valence', '%+.2f' % SRC.valence), ('expr_arousal', '%+.2f' % SRC.arousal), ('model_version', 'emotiefflib@1.x'), ('run_id', 'r-0042')]
+                 ('expr_valence', fmt_signed(SRC.valence)), ('expr_arousal', fmt_signed(SRC.arousal)), ('model_version', getattr(SRC, 'model_version', 'emotiefflib@1.x')), ('run_id', getattr(SRC, 'run_id', 'r-0042'))]
         fk, fv = font('mono', 18), font('monob', 24)
         ws = [max(fk.measureText(k), fv.measureText(v)) + 44 for k, v in chips]
         x = W / 2 - (sum(ws) + 12 * (len(ws) - 1)) / 2
@@ -1110,7 +1137,7 @@ def main():
     n0, n1 = ARGS.start, N_FILM if ARGS.end is None else ARGS.end
     root, ext = os.path.splitext(ARGS.out)
     tmp = root + '.part' + (ext or '.mp4')          # renamed on success, so a stopped render leaves no half file
-    ff = subprocess.Popen(['ffmpeg', '-y', '-loglevel', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', '%dx%d' % (W, H),
+    ff = subprocess.Popen([filmlib.ffmpeg_exe(), '-y', '-loglevel', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', '%dx%d' % (W, H),
                            '-r', str(FPS), '-i', '-', '-c:v', 'libx264', '-crf', str(ARGS.crf), '-preset', 'medium',
                            '-pix_fmt', 'yuv420p', '-r', str(FPS), '-movflags', '+faststart', tmp], stdin=subprocess.PIPE)
     for n in range(n0, n1):

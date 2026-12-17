@@ -7,6 +7,8 @@ import functools
 import glob
 import math
 import os
+import shutil
+import sys
 
 import numpy as np
 import skia
@@ -125,6 +127,23 @@ def fill(rgb, a=1.0, blur=0):
     if blur:
         p.setMaskFilter(skia.MaskFilter.MakeBlur(skia.kNormal_BlurStyle, blur))
     return p
+
+
+# ---------------------------------------------------------------- ffmpeg
+@functools.lru_cache(maxsize=1)
+def ffmpeg_exe():
+    """ffmpeg on the path, beside the interpreter (.venv/bin/ffmpeg), or from the imageio-ffmpeg package."""
+    exe = shutil.which('ffmpeg')
+    if exe:
+        return exe
+    beside = os.path.join(os.path.dirname(sys.executable), 'ffmpeg')
+    if os.path.isfile(beside) and os.access(beside, os.X_OK):
+        return beside
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        raise SystemExit('ffmpeg not found: pip install imageio-ffmpeg, or install ffmpeg and put it on the path')
 
 
 # ---------------------------------------------------------------- face mesh topology

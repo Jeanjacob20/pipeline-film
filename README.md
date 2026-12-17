@@ -12,10 +12,14 @@ It is an explainer, not a result. The clip is synthetic and every number on scre
 |---|---|
 | `film.py` | Camera path, the 3D stages, the pixel zoom, titles, and the command line. Run this. |
 | `synthetic_source.py` | The stand-in clip (two mannequin speakers) and everything the film says the pipeline found on it. This is the part a real clip replaces. |
-| `filmlib.py` | Shared helpers: sizes, palette, easing, fonts and text, and the face-mesh topology. |
+| `filmlib.py` | Shared helpers: sizes, palette, easing, fonts and text, the face-mesh topology, and the ffmpeg lookup. |
+| `clip_source.py` | A real clip as the source: frames decoded with ffmpeg, findings read from the analysis JSON. Runs no model. |
+| `analyze_clip.py` | Runs Face Landmarker and EmotiEffLib on one moment of a real clip and writes `clips/ID.analysis.json`. |
+| `download_clip.py` | Downloads one clip with `yt-dlp` into `clips/`, with a provenance sidecar (source URL, capture time, sha256). |
 | `assets/canonical_face_model.obj` | MediaPipe's generic face mesh (468 vertices, 898 triangles). |
 | `assets/fonts/` | Inter and DejaVu Sans Mono, with their licence files. |
-| `requirements.txt` | `numpy`, `scipy`, `skia-python`. |
+| `requirements.txt` | `numpy`, `scipy`, `skia-python`. Enough to render, including a real clip that is already analysed. |
+| `requirements-analysis.txt` | What `download_clip.py` and `analyze_clip.py` need on top. |
 
 ## Run it
 
@@ -70,8 +74,9 @@ camera path is `CAMKEYS`: timed position and target points joined by a monotone 
 - Facial outputs are "expression", never "emotion" (proposal sections 5.4 and 14). The panel
   carries the line "expression, not emotion". The eight class names are the library's own.
 - Proposal vocabulary: Layer 0 speakers, Layer 3 visual, `start_ms`, `end_ms`, `model_version`, `run_id`.
-- No real people, names or footage. The speakers are mannequins built from the generic mesh,
-  with roles only (CEO, CFO).
+- The default film has no real people, names or footage. The speakers are mannequins built from
+  the generic mesh, with roles only (CEO, CFO). With `--clip` the footage is real; the film still
+  adds roles only, never names.
 
 ## Assumptions still open
 
@@ -86,8 +91,43 @@ camera path is `CAMKEYS`: timed position and target points joined by a monotone 
 
 ## Using a real clip
 
-`film.py` reads the clip only through the object `SRC` (`SRC = SyntheticSource()` near the top).
-A real-clip source has to provide the same things:
+`film.py` reads the clip only through the object `SRC`. Without options that is the synthetic clip.
+With `--clip` it is a `ClipSource`, which decodes frames with ffmpeg and reads everything "found"
+on them from an analysis file. Three steps, the first two once per clip:
+
+```
+pip install -r requirements-analysis.txt
+python download_clip.py "URL"                                   # clips/ID.mp4 and clips/ID.json
+python analyze_clip.py clips/ID.mp4 --frame 1636 --role CEO --role-source "name caption on screen"
+python film.py --clip clips/ID.mp4 still 900 frame.png          # then render as usual
+python film.py --clip clips/ID.mp4 render out/film_clip.mp4
+```
+
+`--frame` (or `--at SECONDS`) is the sampled frame the film follows. The film shows the 6 s before
+it, so pick a moment at least 7 s into one continuous shot, with the face frontal and the eyes open.
+`clips/` and `out/` are in `.gitignore`: clips, sidecars, analysis files and renders stay local.
+
+What a real clip changes on screen:
+
+- The stages work with any number of faces. Face 0 (the largest) is followed; other faces get a box
+  and landmarks and stay on the frame. With one face, stage 04 has one mouth signal.
+- Times come from the clip's own frame rate. A 29.97 fps clip shows "29.97 frames per second", and
+  the sampled frames are 200.2 ms apart, shown rounded.
+- A real clip has no timecode burned in, so the clock is drawn beside the screen in stage 01.
+- Face Landmarker gives no detection score, so the face label is "face 0" without a number.
+
+What is real and what is not, with a real clip:
+
+- **Real:** the frames, the 478 landmarks, the mouth signal (gap between the inner lips over the
+  face height, on eight sampled frames), and the expression scores, valence and arousal (EmotiEffLib
+  `enet_b0_8_va_mtl` on the chosen frame only). The `jawOpen` blendshape is saved as well, but on
+  the first clip it stayed under 0.01 while the lips visibly moved, so it is not the mouth signal.
+- **Placeholder:** the speaker turns. There is no Layer 0 diarisation step yet, so voiced audio
+  around the chosen frame is given to SPEAKER_00, assuming the face on screen is the one talking.
+  The analysis file says so in `speaker_turns_source`. Stage 04 remains a guess (see above).
+- **Set by hand:** the role label (`--role`), with its origin recorded in `role_source`.
+
+The `SRC` interface, for anyone writing another source:
 
 | Attribute or method | Meaning |
 |---|---|
@@ -95,18 +135,22 @@ A real-clip source has to provide the same things:
 | `frame(fi)` | Clip frame `fi` as a 1600 x 900 skia image. The film shows the 6 s before `stack_first`, then the stack. |
 | `hires_size`, `hires()` | Decoded size, and the chosen frame at that size as (skia image, H x W x 4 uint8 array). Used by the pixel zoom. |
 | `zoom_pixel` | (x, y) of the pixel the zoom lands on, in decoded-frame coordinates. |
-| `faces` | One dict per face on the chosen frame: `cx`, `cy`, `s`, `px`, `py`, `V`, `score`, `speaker`, `role`. Landmark `i` sits at texture pixel (`cx + s*V[i,0]`, `cy - s*V[i,1]`); `V[i,2]` is depth in the same units, positive towards the viewer. Landmarks use MediaPipe's numbering, so Face Landmarker output maps directly (first 468 points). |
-| `face_points(i, extra_yaw)` | (px, py, V) for face `i` turned by `extra_yaw` radians about its vertical axis. For real landmarks, rotate `V` about the Y axis and recompute `px`. |
-| `expr`, `valence`, `arousal` | EmotiEffLib scores for face 0 on the chosen frame. |
+| `faces` | One dict per face on the chosen frame: `cx`, `cy`, `s`, `px`, `py`, `V`, `score` (or `None`), `speaker`, `role`. Landmark `i` sits at texture pixel (`cx + s*V[i,0]`, `cy - s*V[i,1]`); `V[i,2]` is depth in the same units, positive towards the viewer. Landmarks use MediaPipe's numbering (first 468 points). |
+| `face_points(i, extra_yaw)` | (px, py, V) for face `i` turned by `extra_yaw` radians about its vertical axis. |
+| `expr`, `valence`, `arousal` | EmotiEffLib scores for face 0 on the chosen frame, highest first. |
 | `speaker_turns`, `mouth` | Speaker turns in ms relative to the chosen frame; one mouth-opening value per sampled frame and face, starting 600 ms before it. |
+| `has_timecode`, `model_version`, `run_id` | Optional: whether the frames carry their own timecode (default yes), and the two values shown in the closing row. |
 
-Limits to know before doing this: the stages assume exactly two faces (face 0 is followed,
-face 1 stays on the frame), the sampling step (every sixth frame, 200 ms) is written into the
-stage code, and no real-clip source has been written or tested yet.
+Limits: the sampling step (every sixth frame) is written into the stage code, and the real-clip
+path has been checked on one clip only. `mediapipe` and `onnxruntime` had no build for Python 3.14
+on Intel macOS when this was written, so `analyze_clip.py` may need another machine or Python
+version; rendering does not.
 
 Before using real footage, check the clip's source and licence with Legal (proposal section 14),
 keep the result internal, and take identity labels from the pipeline's own output, name captions
-or a participant list.
+or a participant list. Footage from broadcast media or third-party uploads is outside the
+platform's collection rules (proposal sections 4.1 and 4.3): a film made with it is a local
+proof of concept, not a platform output.
 
 ## Picking this up in a Claude chat
 

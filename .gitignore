@@ -4,3 +4,6 @@ __pycache__/
 *.png
 out/
 .DS_Store
+clips/
+assets/*.task
+assets/*.onnx
